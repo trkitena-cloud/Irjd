@@ -1,0 +1,118 @@
+name: Build KitenaDev Lite Loader + Mod
+
+# Builds TWO arm64 .so files (the shim that replaces libminecraftpe.so, and our own mod from
+# mod/) with the NDK, patches YOUR OWN Minecraft APK with the shim, zipaligns and signs it, and
+# uploads both the patched APK and the mod .so as artifacts.
+#
+# This workflow reads your APK from input/base.apk in this repo. That means this repo must be
+# PRIVATE and must never be pushed anywhere public: input/base.apk is a copy of Mojang's own
+# binary. Only run this in a private repository, for your own device, with an APK you already
+# legitimately own.
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_id:
+        description: "Application id for the patched app, e.g. com.you.loader"
+        required: true
+        default: "com.kitenadev.loader"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check base.apk is present
+        run: |
+          if [ ! -f input/base.apk ]; then
+            echo "::error::input/base.apk is missing. Put your own legally-obtained Minecraft" \
+                 "Bedrock APK there (committed to this PRIVATE repo only) before running this workflow."
+            exit 1
+          fi
+
+      - name: Set up NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+          local-cache: true
+
+      - name: Set up JDK 17 (for apksigner/zipalign's cmdline-tools)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android cmdline-tools (zipalign, apksigner)
+        run: |
+          set -e
+          sdk_root="$HOME/android-sdk"
+          mkdir -p "$sdk_root/cmdline-tools"
+          curl -sSL -o cmdline-tools.zip \
+            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q cmdline-tools.zip -d "$sdk_root/cmdline-tools"
+          mv "$sdk_root/cmdline-tools/cmdline-tools" "$sdk_root/cmdline-tools/latest"
+          yes | "$sdk_root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk_root" \
+            "build-tools;34.0.0" > /dev/null
+          echo "$sdk_root/build-tools/34.0.0" >> "$GITHUB_PATH"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+
+      - name: Configure + build shim (arm64-v8a)
+        run: |
+          set -e
+          cmake -S native/shim -B build/shim -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${{ steps.ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/shim --config Release
+          find build/shim -name "libminecraftpe.so"
+
+      - name: Configure + build our mod (arm64-v8a)
+        run: |
+          set -e
+          cmake -S mod -B build/mod -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${{ steps.ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/mod --config Release
+          find build/mod -name "libkitenamod.so"
+
+      - name: Patch APK with the shim
+        run: |
+          set -e
+          shim=$(find build/shim -name "libminecraftpe.so" | head -n1)
+          python3 tools/patch_apk.py \
+            --apk input/base.apk \
+            --shim "$shim" \
+            --package "${{ inputs.package_id }}" \
+            --out patched_unsigned.apk
+
+      - name: Zipalign
+        run: zipalign -p -f 4 patched_unsigned.apk patched_aligned.apk
+
+      - name: Generate debug keystore
+        run: |
+          keytool -genkeypair -v -keystore debug.keystore -storepass android -alias loader \
+            -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=KitenaDev Loader, OU=Dev, O=Dev, L=Dev, S=Dev, C=TR"
+
+      - name: Sign APK
+        run: |
+          apksigner sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android \
+            --out patched_signed.apk patched_aligned.apk
+          apksigner verify patched_signed.apk
+
+      - name: Upload patched APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: kitenadev-loader-${{ inputs.package_id }}
+          path: patched_signed.apk
+          retention-days: 7
+
+      - name: Upload our mod .so
+        uses: actions/upload-artifact@v4
+        with:
+          name: libkitenamod-arm64
+          path: build/mod/**/libkitenamod.so
+          retention-days: 7
